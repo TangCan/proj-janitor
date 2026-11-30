@@ -3692,6 +3692,100 @@ class GitBundleVerifyTests(unittest.TestCase):
                 verify_manifest(manifest, decrypt_passphrase_file=wrong)
 
 
+class EncryptedSameSecondBackupTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is required")
+    def test_two_encrypted_backups_in_one_second_get_matching_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "app"
+            project.mkdir()
+            (project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+            (project / "file.txt").write_text("one\n", encoding="utf-8")
+            passphrase = root / "pass.txt"
+            passphrase.write_text("pw\n", encoding="utf-8")
+            os.chmod(passphrase, 0o600)
+            dest = root / "backups"
+
+            for _ in range(2):
+                _, records, failures = run_backup(
+                    [scan_project(project)],
+                    dest,
+                    encrypt_passphrase_file=passphrase,
+                )
+                self.assertFalse(failures)
+                self.assertEqual(len(records), 1)
+
+            manifests = sorted((dest / "app").glob("manifest-*.json"))
+            self.assertEqual(len(manifests), 2)
+            for manifest in manifests:
+                document = json.loads(manifest.read_text(encoding="utf-8"))
+                archive = Path(document["records"][0]["archive"])
+                stamp = manifest.name.removeprefix("manifest-").removesuffix(".json")
+                self.assertEqual(archive.name, f"app-{stamp}.tar.gz.enc")
+
+            latest = max(manifests, key=lambda path: path.stat().st_mtime)
+            out = root / "restored"
+            execute_restore(
+                plan_restore(latest, dest=out),
+                verify=True,
+                decrypt_passphrase_file=passphrase,
+            )
+            self.assertEqual(
+                (out / "app" / "file.txt").read_text(encoding="utf-8"), "one\n"
+            )
+
+class FirstIncrementalSnapshotTests(unittest.TestCase):
+    def test_first_incremental_backup_is_a_full_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "app"
+            project.mkdir()
+            (project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+            (project / "file.txt").write_text("one\n", encoding="utf-8")
+            dest = root / "backups"
+
+            manifests, records, failures = run_backup(
+                [scan_project(project)], dest, incremental=True
+            )
+            self.assertFalse(failures)
+            self.assertIsNone(records[0].incremental)
+            result = verify_manifest(manifests[0])
+            self.assertEqual(result[0]["status"], "verified")
+
+            out = root / "restored"
+            execute_restore(plan_restore(manifests[0], dest=out), verify=True)
+            self.assertEqual(
+                (out / "app" / "file.txt").read_text(encoding="utf-8"), "one\n"
+            )
+
+    def test_second_incremental_backup_uses_the_full_snapshot_as_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "app"
+            project.mkdir()
+            (project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+            (project / "file.txt").write_text("one\n", encoding="utf-8")
+            dest = root / "backups"
+
+            manifests, _, failures = run_backup(
+                [scan_project(project)], dest, incremental=True
+            )
+            self.assertFalse(failures)
+            time.sleep(1.05)
+            (project / "file.txt").write_text("two\n", encoding="utf-8")
+            manifests, records, failures = run_backup(
+                [scan_project(project)], dest, incremental=True
+            )
+            self.assertFalse(failures)
+            self.assertIsNotNone(records[0].incremental)
+            self.assertTrue(records[0].incremental["base"])
+
+            out = root / "restored"
+            execute_restore(plan_restore(manifests[0], dest=out), verify=True)
+            self.assertEqual(
+                (out / "app" / "file.txt").read_text(encoding="utf-8"), "two\n"
+            )
+
 class IncrementalRestoreAtomicityTests(unittest.TestCase):
     def test_failed_delta_leaves_no_target_and_no_temp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

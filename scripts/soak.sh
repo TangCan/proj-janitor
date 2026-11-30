@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Bounded soak test for V-02: repeated backup/verify/restore cycles (CR-258).
-# Usage: scripts/soak.sh [cycles] [python|rust|both]
-# Defaults: 50 cycles, both implementations (Rust binary target/release/projjan).
+# Bounded soak test for V-02: repeated backup/verify/restore cycles (CR-258/CR-259).
+# Usage: scripts/soak.sh [cycles] [python|rust|both] [full|incremental|encrypted]
+# Defaults: 50 cycles, both implementations, full mode.
 # Each cycle overwrites a file, backs up with --keep 5 --yes, verifies the latest
 # manifest, restores to a fresh directory, checks content, then removes it.
-# Fails on: non-zero CLI exit, wrong restored content, stray temp dirs, or a
-# manifest count above the retention bound.
+# Modes: full (archive snapshots), incremental (delta chain), encrypted (openssl).
+# Fails on: non-zero CLI exit, wrong restored content, stray temp dirs, a
+# manifest count above the retention bound (full/encrypted), or dangling
+# archives in an incremental chain.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,6 +15,7 @@ cd "$ROOT"
 
 cycles="${1:-50}"
 impl="${2:-both}"
+mode="${3:-full}"
 case "$cycles" in
   ''|*[!0-9]*)
     echo "cycles must be a positive integer: $cycles" >&2
@@ -22,6 +25,17 @@ esac
 if [ "$cycles" -lt 1 ]; then
   echo "cycles must be >= 1: $cycles" >&2
   exit 2
+fi
+case "$mode" in
+  full|incremental|encrypted) ;;
+  *)
+    echo "mode must be full, incremental, or encrypted: $mode" >&2
+    exit 2
+    ;;
+esac
+if [ "$mode" = "encrypted" ] && ! command -v openssl >/dev/null 2>&1; then
+  echo "encrypted soak requires openssl in PATH" >&2
+  exit 1
 fi
 
 python_cmd=(python3 -m proj_janitor)
@@ -44,7 +58,7 @@ run_impl() {
   local label="$1"
   shift
   local command=("$@")
-  local work="$ROOT/.soak-$label"
+  local work="$ROOT/.soak-$label-$mode"
   local project="$work/soak"
   local dest="$work/backups"
   local started
@@ -54,19 +68,35 @@ run_impl() {
   chmod 700 "$work"
   printf '[project]\nname = "soak"\n' > "$project/pyproject.toml"
   printf 'cycle 0\n' > "$project/file.txt"
+  local passphrase="$work/pass.txt"
+  printf 'soak-pass\n' > "$passphrase"
+  chmod 600 "$passphrase"
+
+  local backup_args=(--always-archive --keep 5 --yes)
+  local verify_args=()
+  local restore_args=()
+  case "$mode" in
+    incremental) backup_args+=(--incremental) ;;
+    encrypted)
+      backup_args+=(--encrypt-passphrase-file "$passphrase")
+      verify_args+=(--decrypt-passphrase-file "$passphrase")
+      restore_args+=(--decrypt-passphrase-file "$passphrase")
+      ;;
+  esac
 
   local i
   for ((i = 1; i <= cycles; i++)); do
     printf 'cycle %s\n' "$i" > "$project/file.txt"
     "${command[@]}" backup "$project" --backup-dest "$dest" \
-      --always-archive --keep 5 --yes >/dev/null
+      "${backup_args[@]}" >/dev/null 2>&1
     local manifest
-    manifest="$(ls -t "$dest/soak"/manifest-*.json | head -1)"
-    "${command[@]}" verify "$manifest" >/dev/null
+    manifest="$(ls -t "$dest/soak"/manifest-*.json | sed -n 1p)"
+    "${command[@]}" verify "$manifest" "${verify_args[@]}" >/dev/null 2>&1
     local out="$work/restore-$i"
-    "${command[@]}" restore "$manifest" --dest "$out" --yes >/dev/null
+    "${command[@]}" restore "$manifest" --dest "$out" --yes \
+      "${restore_args[@]}" >/dev/null 2>&1
     if [ "$(cat "$out/soak/file.txt")" != "cycle $i" ]; then
-      echo "FAIL: $label cycle $i restored wrong content" >&2
+      echo "FAIL: $label/$mode cycle $i restored wrong content" >&2
       exit 1
     fi
     rm -rf "$out"
@@ -74,18 +104,37 @@ run_impl() {
 
   local manifests
   manifests="$(find "$dest/soak" -maxdepth 1 -name 'manifest-*.json' | wc -l)"
-  if [ "$manifests" -gt 5 ]; then
-    echo "FAIL: $label kept $manifests manifests (expected <= 5)" >&2
+  if [ "$mode" != "incremental" ] && [ "$manifests" -gt 5 ]; then
+    echo "FAIL: $label/$mode kept $manifests manifests (expected <= 5)" >&2
     exit 1
+  fi
+  if [ "$mode" = "incremental" ]; then
+    # Every retained manifest must still reference an existing archive.
+    local missing=0
+    while IFS= read -r manifest; do
+      local archive
+      archive="$(python3 - "$manifest" <<'PY'
+import json, sys
+from pathlib import Path
+record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["records"][0]
+print(record["archive"])
+PY
+)"
+      [ -f "$archive" ] || missing=$((missing + 1))
+    done < <(find "$dest/soak" -maxdepth 1 -name 'manifest-*.json')
+    if [ "$missing" -ne 0 ]; then
+      echo "FAIL: $label/$mode has $missing manifest(s) without archives" >&2
+      exit 1
+    fi
   fi
   local leftovers
   leftovers="$(find "$work" -maxdepth 1 -name '.*-restore-*' | wc -l)"
   if [ "$leftovers" -ne 0 ]; then
-    echo "FAIL: $label left $leftovers restore temp dir(s)" >&2
+    echo "FAIL: $label/$mode left $leftovers restore temp dir(s)" >&2
     exit 1
   fi
   local elapsed=$(( $(date +%s) - started ))
-  echo "soak $label: $cycles cycles OK (${elapsed}s, $manifests manifest(s) retained)"
+  echo "soak $label/$mode: $cycles cycles OK (${elapsed}s, $manifests manifest(s) retained)"
   rm -rf "$work"
 }
 

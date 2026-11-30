@@ -117,6 +117,58 @@ fn retention_keeps_newest_and_only_removes_manifest_referenced_artifacts() {
 }
 
 #[test]
+fn retention_accepts_encrypted_artifacts() {
+    let temp = TestDir::new();
+    let root = temp.0.join("backups");
+    let project = root.join("demo");
+    fs::create_dir_all(&project).unwrap();
+    let old_archive = project.join("demo-20261101-100000.tar.gz.enc");
+    fs::write(&old_archive, b"old encrypted").unwrap();
+    let old_manifest = project.join("manifest-20261101-100000.json");
+    fs::write(
+        &old_manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "records": [{
+                "project": "demo",
+                "strategy": "archive",
+                "archive": old_archive,
+                "encryption": "openssl-aes-256-cbc-pbkdf2",
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let new_archive = project.join("demo-20261101-110000.tar.gz.enc");
+    fs::write(&new_archive, b"new encrypted").unwrap();
+    let new_manifest = project.join("manifest-20261101-110000.json");
+    fs::write(
+        &new_manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "records": [{
+                "project": "demo",
+                "strategy": "archive",
+                "archive": new_archive,
+                "encryption": "openssl-aes-256-cbc-pbkdf2",
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let plan = plan_retention(&root, 1).unwrap();
+    assert_eq!(plan.kept_manifests, 1);
+    assert_eq!(plan.artifacts.len(), 1);
+    let result = apply_retention_plan(plan);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(!old_manifest.exists());
+    assert!(!old_archive.exists());
+    assert!(new_manifest.exists());
+    assert!(new_archive.exists());
+}
+
+#[test]
 fn retention_refuses_unknown_manifest_strategy() {
     let temp = TestDir::new();
     let root = temp.0.join("backups");

@@ -23,6 +23,7 @@ def write_manifest(
     strategy: str,
     artifact: str | None = None,
     created_at: str | None = None,
+    encryption: str | None = None,
 ) -> Path:
     record = {
         "project": "demo",
@@ -31,6 +32,7 @@ def write_manifest(
         "archive_bytes": 0,
         "source_bytes": 0,
         "sha256": "0" * 64 if artifact else None,
+        "encryption": encryption,
     }
     path = directory / f"manifest-{stamp}.json"
     document = {"schema_version": 2, "records": [record]}
@@ -126,6 +128,45 @@ class RetentionTests(unittest.TestCase):
             self.assertNotIn(paths["-2"], deleted)
             self.assertIn(paths["-4"], deleted)
             self.assertIn(paths["-5"], deleted)
+
+    def test_encrypted_artifacts_are_recognized(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / "demo"
+            directory.mkdir()
+            directory = directory.resolve()
+            old_archive = "demo-20261101-100000.tar.gz.enc"
+            old_manifest = write_manifest(
+                directory,
+                "20261101-100000",
+                "archive",
+                old_archive,
+                encryption="openssl-aes-256-cbc-pbkdf2",
+            )
+            (directory / old_archive).write_bytes(b"old encrypted")
+            new_archive = "demo-20261101-110000.tar.gz.enc"
+            new_manifest = write_manifest(
+                directory,
+                "20261101-110000",
+                "archive",
+                new_archive,
+                encryption="openssl-aes-256-cbc-pbkdf2",
+            )
+            (directory / new_archive).write_bytes(b"new encrypted")
+
+            plan = build_retention_plan(root, keep=1)
+
+            self.assertEqual(plan.kept_manifests, 1)
+            self.assertEqual(
+                {item.path for item in plan.files},
+                {old_manifest, directory / old_archive},
+            )
+            result = apply_retention_plan(plan)
+            self.assertEqual(result.errors, ())
+            self.assertFalse(old_manifest.exists())
+            self.assertFalse((directory / old_archive).exists())
+            self.assertTrue(new_manifest.exists())
+            self.assertTrue((directory / new_archive).exists())
 
     def test_prune_cli_previews_by_default_and_requires_explicit_apply(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

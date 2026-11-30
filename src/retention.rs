@@ -595,7 +595,14 @@ fn artifact_path(
     } else {
         ".tar.gz"
     };
-    let expected = format!("{project}-{stamp}{suffix}");
+    let encrypted = record["encryption"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty());
+    // Encrypted payloads keep the plaintext suffix and add `.enc`.
+    let expected = format!(
+        "{project}-{stamp}{suffix}{}",
+        if encrypted { ".enc" } else { "" }
+    );
     anyhow::ensure!(
         Path::new(raw)
             .file_name()

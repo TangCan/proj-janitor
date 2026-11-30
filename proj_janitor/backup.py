@@ -895,6 +895,9 @@ def _backup_project_with_identity(
     archive = archive_dir / name
     patterns = tuple(patterns)
     exclude_patterns = tuple(exclude_patterns)
+    # Without a usable base (fresh destination or no inventory yet) the
+    # snapshot must be complete and must not claim an incremental parent.
+    has_base = base_name is not None and previous is not None
 
     digest, archive_bytes, archive_identity, inventory, deleted = (
         _create_incremental_archive(
@@ -904,13 +907,15 @@ def _backup_project_with_identity(
             exclude_git_metadata,
             exclude_patterns,
             previous,
-            delta=incremental,
+            delta=incremental and has_base,
             exclude_secrets=exclude_secrets,
             progress_label=project.name if progress else None,
         )
     )
     incremental_info = (
-        {"base": base_name, "deleted": deleted} if incremental else None
+        {"base": base_name, "deleted": deleted}
+        if incremental and has_base
+        else None
     )
     record = BackupRecord(
         project=project.name,
@@ -1705,7 +1710,7 @@ def _unique_artifact_name(
     base = f"{project_name}-{timestamp}{suffix}"
     candidate = artifact_dir / base
     counter = 2
-    while candidate in used or candidate.exists():
+    while candidate in used or candidate.exists() or (candidate.parent / f"{candidate.name}.enc").exists():
         candidate = artifact_dir / f"{project_name}-{timestamp}-{counter}{suffix}"
         counter += 1
     used.add(candidate)

@@ -1209,6 +1209,144 @@ fn failed_incremental_delta_leaves_no_target() {
 }
 
 #[test]
+fn encrypted_same_second_backups_get_matching_names() {
+    if Command::new("openssl").arg("version").output().is_err() {
+        return;
+    }
+    let temp = TestDir::new();
+    let project = temp.0.join("app");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("pyproject.toml"), "[project]\n").unwrap();
+    fs::write(project.join("file.txt"), "one\n").unwrap();
+    let passphrase = temp.0.join("pass.txt");
+    fs::write(&passphrase, "pw\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&passphrase).unwrap().permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&passphrase, perms).unwrap();
+    }
+    let dest = temp.0.join("backups");
+
+    for _ in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_projjan"))
+            .args(["backup", "--always-archive", "--backup-dest"])
+            .arg(&dest)
+            .arg("--encrypt-passphrase-file")
+            .arg(&passphrase)
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut manifests: Vec<PathBuf> = fs::read_dir(dest.join("app"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("manifest-"))
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(manifests.len(), 2, "{manifests:?}");
+    manifests.sort();
+    for manifest in &manifests {
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        let archive = PathBuf::from(document["records"][0]["archive"].as_str().unwrap());
+        let stamp = manifest
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .strip_prefix("manifest-")
+            .unwrap()
+            .strip_suffix(".json")
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            archive.file_name().unwrap().to_string_lossy(),
+            format!("app-{stamp}.tar.gz.enc")
+        );
+    }
+
+    let out = temp.0.join("restored");
+    let restore = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["restore", "--yes", "--dest"])
+        .arg(&out)
+        .arg(&manifests[1])
+        .arg("--decrypt-passphrase-file")
+        .arg(&passphrase)
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("app/file.txt")).unwrap(),
+        "one\n"
+    );
+}
+
+#[test]
+fn first_incremental_backup_is_a_full_snapshot() {
+    let temp = TestDir::new();
+    let project = temp.0.join("app");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("pyproject.toml"), "[project]\n").unwrap();
+    fs::write(project.join("file.txt"), "one\n").unwrap();
+    let dest = temp.0.join("backups");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args([
+            "backup",
+            "--always-archive",
+            "--incremental",
+            "--backup-dest",
+        ])
+        .arg(&dest)
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = fs::read_dir(dest.join("app"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("manifest-"))
+        .map(|entry| entry.path())
+        .next()
+        .expect("manifest");
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert!(document["records"][0]["incremental"].is_null());
+
+    let out = temp.0.join("restored");
+    let restore = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["restore", "--yes", "--dest"])
+        .arg(&out)
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("app/file.txt")).unwrap(),
+        "one\n"
+    );
+}
+
+#[test]
 fn retention_keeps_newest_same_second_snapshots() {
     let temp = TestDir::new();
     let project = temp.0.join("soak");

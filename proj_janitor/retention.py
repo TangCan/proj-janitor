@@ -335,6 +335,10 @@ def _artifact_for_manifest(
     assert match is not None
     stamp = match.group(1) + (f"-{match.group(2)}" if match.group(2) else "")
     suffix = ".bundle" if strategy == "git_bundle" else ".tar.gz"
+    encryption = record.get("encryption")
+    if isinstance(encryption, str) and encryption:
+        # Encrypted payloads keep the plaintext suffix and add `.enc`.
+        suffix += ".enc"
     expected = f"{record['project']}-{stamp}{suffix}"
     if Path(raw).name != expected:
         raise RetentionError(f"unexpected artifact path in manifest: {manifest_path}")
