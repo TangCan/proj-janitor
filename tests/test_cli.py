@@ -7,6 +7,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -2076,6 +2077,60 @@ class CliTests(unittest.TestCase):
                 err,
                 rf"progress: {re.escape(project.name)}: openssl decrypt done \(\d+s\)",
             )
+
+    def test_backup_refuses_while_destination_lock_is_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = make_project(root)
+            dest = root / "backups"
+            dest.mkdir()
+            lock = dest / ".projjan-backup.lock"
+            lock.write_text("123\n", encoding="utf-8")
+            code, _out, err = run_cli(
+                "backup", str(project), "--backup-dest", str(dest), "--always-archive"
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("another backup is running", err)
+            self.assertFalse(list((dest / "app").glob("manifest-*.json")))
+
+            lock.unlink()
+            code, _out, err = run_cli(
+                "backup", str(project), "--backup-dest", str(dest), "--always-archive"
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(list((dest / "app").glob("manifest-*.json"))), 1)
+
+    def test_backup_replaces_stale_destination_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = make_project(root)
+            dest = root / "backups"
+            dest.mkdir()
+            lock = dest / ".projjan-backup.lock"
+            lock.write_text("123\n", encoding="utf-8")
+            old = time.time() - 3 * 60 * 60
+            os.utime(lock, (old, old))
+            code, _out, err = run_cli(
+                "backup", str(project), "--backup-dest", str(dest), "--always-archive"
+            )
+            self.assertEqual(code, 0, err)
+            self.assertFalse(lock.exists())
+
+    def test_prune_refuses_while_destination_lock_is_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = make_project(root)
+            dest = root / "backups"
+            run_cli(
+                "backup", str(project), "--backup-dest", str(dest), "--always-archive"
+            )
+            lock = dest / ".projjan-backup.lock"
+            lock.write_text("123\n", encoding="utf-8")
+            code, _out, err = run_cli(
+                "prune", str(dest), "--keep", "1", "--apply", "--yes"
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("another backup is running", err)
 
     def test_backup_json_outputs_records_and_manifests(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

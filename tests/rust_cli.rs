@@ -1365,6 +1365,74 @@ fn git_timeout_env_var_fires_from_cli() {
 }
 
 #[test]
+fn backup_refuses_while_destination_locked() {
+    let temp = TestDir::new();
+    let project = temp.0.join("app");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("pyproject.toml"), "[project]\n").unwrap();
+    let dest = temp.0.join("backups");
+    fs::create_dir_all(&dest).unwrap();
+    let lock = dest.join(".projjan-backup.lock");
+    fs::write(&lock, "123\n").unwrap();
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["backup", "--always-archive", "--backup-dest"])
+        .arg(&dest)
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "lock must refuse the backup");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("another backup is running"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    fs::remove_file(&lock).unwrap();
+    let accepted = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["backup", "--always-archive", "--backup-dest"])
+        .arg(&dest)
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+}
+
+#[test]
+fn prune_refuses_while_destination_locked() {
+    let temp = TestDir::new();
+    let project = temp.0.join("app");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("pyproject.toml"), "[project]\n").unwrap();
+    let dest = temp.0.join("backups");
+    let backup = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["backup", "--always-archive", "--backup-dest"])
+        .arg(&dest)
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(backup.status.success());
+    let lock = dest.join(".projjan-backup.lock");
+    fs::write(&lock, "123\n").unwrap();
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["prune", "--keep", "1", "--apply", "--yes"])
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "lock must refuse prune");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("another backup is running"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+#[test]
 fn first_incremental_backup_is_a_full_snapshot() {
     let temp = TestDir::new();
     let project = temp.0.join("app");

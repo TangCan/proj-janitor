@@ -385,135 +385,142 @@ def run_backup(
         ]
         return manifest_paths, [], failures
 
-    if manifest_paths and not backup_dest.exists():
-        backup_dest.mkdir(mode=0o700, parents=True, exist_ok=True)
-    patterns = artifact_patterns(include_artifacts)
-    records: list[BackupRecord] = []
-    completed_paths: list[Path] = []
-    failures: list[tuple[str, str]] = []
-    created_at = datetime.now(timezone.utc).isoformat()
-    total = len(plans)
-    progress_started = time.monotonic() if progress else None
-    for index, (manifest_path, plan) in enumerate(
-        zip(manifest_paths, plans, strict=True), start=1
-    ):
-        if progress:
-            print(
-                f"progress: backing up {index}/{total}: {plan.project.name}",
-                file=sys.stderr,
-            )
-        if plan.strategy == "blocked":
-            failures.append(
-                (plan.project.name, plan.reason or "unsafe to archive")
-            )
-            continue
-        if plan.strategy == "archive":
-            unsafe_paths = find_unsafe_archive_paths(
-                plan.project.path,
-                include_artifacts=include_artifacts,
-                exclude_git_metadata=exclude_git_metadata,
-                exclude_patterns=tuple(exclude_patterns),
-                exclude_secrets=exclude_secrets,
-            )
-            if unsafe_paths:
+    backup_lock = (
+        acquire_backup_lock(backup_dest) if manifest_paths else None
+    )
+    try:
+        if manifest_paths and not backup_dest.exists():
+            backup_dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+        patterns = artifact_patterns(include_artifacts)
+        records: list[BackupRecord] = []
+        completed_paths: list[Path] = []
+        failures: list[tuple[str, str]] = []
+        created_at = datetime.now(timezone.utc).isoformat()
+        total = len(plans)
+        progress_started = time.monotonic() if progress else None
+        for index, (manifest_path, plan) in enumerate(
+            zip(manifest_paths, plans, strict=True), start=1
+        ):
+            if progress:
+                print(
+                    f"progress: backing up {index}/{total}: {plan.project.name}",
+                    file=sys.stderr,
+                )
+            if plan.strategy == "blocked":
                 failures.append(
-                    (plan.project.name, format_unsafe_archive_refusal_detail(unsafe_paths))
+                    (plan.project.name, plan.reason or "unsafe to archive")
                 )
                 continue
-        if plan.strategy == "archive" and fail_on_secrets and not exclude_secrets:
-            secrets = find_possible_secret_paths(
-                plan.project.path,
-                include_artifacts=include_artifacts,
-                exclude_git_metadata=exclude_git_metadata,
-                exclude_patterns=tuple(exclude_patterns),
-            )
-            if secrets:
-                failures.append(
-                    (plan.project.name, format_secret_refusal_detail(secrets))
+            if plan.strategy == "archive":
+                unsafe_paths = find_unsafe_archive_paths(
+                    plan.project.path,
+                    include_artifacts=include_artifacts,
+                    exclude_git_metadata=exclude_git_metadata,
+                    exclude_patterns=tuple(exclude_patterns),
+                    exclude_secrets=exclude_secrets,
                 )
-                continue
-        if plan.strategy == "archive" and check_space:
-            _, nbytes = estimate_archive_stats(
-                plan.project.path,
-                include_artifacts=include_artifacts,
-                exclude_git_metadata=exclude_git_metadata,
-                exclude_patterns=tuple(exclude_patterns),
-                exclude_secrets=exclude_secrets,
-            )
+                if unsafe_paths:
+                    failures.append(
+                        (plan.project.name, format_unsafe_archive_refusal_detail(unsafe_paths))
+                    )
+                    continue
+            if plan.strategy == "archive" and fail_on_secrets and not exclude_secrets:
+                secrets = find_possible_secret_paths(
+                    plan.project.path,
+                    include_artifacts=include_artifacts,
+                    exclude_git_metadata=exclude_git_metadata,
+                    exclude_patterns=tuple(exclude_patterns),
+                )
+                if secrets:
+                    failures.append(
+                        (plan.project.name, format_secret_refusal_detail(secrets))
+                    )
+                    continue
+            if plan.strategy == "archive" and check_space:
+                _, nbytes = estimate_archive_stats(
+                    plan.project.path,
+                    include_artifacts=include_artifacts,
+                    exclude_git_metadata=exclude_git_metadata,
+                    exclude_patterns=tuple(exclude_patterns),
+                    exclude_secrets=exclude_secrets,
+                )
+                try:
+                    available = available_disk_bytes(backup_dest)
+                except OSError as exc:
+                    failures.append((plan.project.name, str(exc)))
+                    continue
+                if archive_space_insufficient(nbytes, available):
+                    failures.append(
+                        (
+                            plan.project.name,
+                            format_space_refusal(
+                                plan.project.name, nbytes, available
+                            ).removeprefix(f"error: {plan.project.name}: "),
+                        )
+                    )
+                    continue
+            manifest_identity: tuple[int, int] | None = None
             try:
-                available = available_disk_bytes(backup_dest)
+                manifest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with _open_new_file(manifest_path) as manifest_file:
+                    reserved = os.fstat(manifest_file.fileno())
+                    manifest_identity = reserved.st_dev, reserved.st_ino
             except OSError as exc:
-                failures.append((plan.project.name, str(exc)))
-                continue
-            if archive_space_insufficient(nbytes, available):
+                if manifest_identity is not None:
+                    _discard_partial_file_if_same(manifest_path, manifest_identity)
                 failures.append(
                     (
                         plan.project.name,
-                        format_space_refusal(
-                            plan.project.name, nbytes, available
-                        ).removeprefix(f"error: {plan.project.name}: "),
+                        _describe_backup_write_error(manifest_path, exc),
                     )
                 )
                 continue
-        manifest_identity: tuple[int, int] | None = None
-        try:
-            manifest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with _open_new_file(manifest_path) as manifest_file:
-                reserved = os.fstat(manifest_file.fileno())
-                manifest_identity = reserved.st_dev, reserved.st_ino
-        except OSError as exc:
-            if manifest_identity is not None:
-                _discard_partial_file_if_same(manifest_path, manifest_identity)
-            failures.append(
-                (
-                    plan.project.name,
-                    _describe_backup_write_error(manifest_path, exc),
+            except BaseException:
+                if manifest_identity is not None:
+                    _discard_partial_file_if_same(manifest_path, manifest_identity)
+                raise
+            assert manifest_identity is not None
+            try:
+                record = _backup_one(
+                    plan,
+                    manifest_path,
+                    manifest_identity,
+                    patterns,
+                    created_at,
+                    include_artifacts,
+                    always_archive,
+                    exclude_git_metadata,
+                    exclude_patterns,
+                    incremental,
+                    fail_on_secrets=False,
+                    exclude_secrets=exclude_secrets,
+                    progress=progress,
+                    encrypt_passphrase_file=encrypt_passphrase_file,
                 )
-            )
-            continue
-        except BaseException:
-            if manifest_identity is not None:
+            except (OSError, tarfile.TarError) as exc:
                 _discard_partial_file_if_same(manifest_path, manifest_identity)
-            raise
-        assert manifest_identity is not None
-        try:
-            record = _backup_one(
-                plan,
-                manifest_path,
-                manifest_identity,
-                patterns,
-                created_at,
-                include_artifacts,
-                always_archive,
-                exclude_git_metadata,
-                exclude_patterns,
-                incremental,
-                fail_on_secrets=False,
-                exclude_secrets=exclude_secrets,
-                progress=progress,
-                encrypt_passphrase_file=encrypt_passphrase_file,
+                failures.append((plan.project.name, str(exc)))
+                continue
+            except BaseException:
+                _discard_partial_file_if_same(manifest_path, manifest_identity)
+                raise
+            records.append(record)
+            completed_paths.append(manifest_path)
+        if progress:
+            elapsed = (
+                "0s"
+                if progress_started is None
+                else format_elapsed(time.monotonic() - progress_started)
             )
-        except (OSError, tarfile.TarError) as exc:
-            _discard_partial_file_if_same(manifest_path, manifest_identity)
-            failures.append((plan.project.name, str(exc)))
-            continue
-        except BaseException:
-            _discard_partial_file_if_same(manifest_path, manifest_identity)
-            raise
-        records.append(record)
-        completed_paths.append(manifest_path)
-    if progress:
-        elapsed = (
-            "0s"
-            if progress_started is None
-            else format_elapsed(time.monotonic() - progress_started)
-        )
-        print(
-            f"progress: done, backed up {len(records)}, failed {len(failures)} "
-            f"({elapsed})",
-            file=sys.stderr,
-        )
-    return completed_paths, records, failures
+            print(
+                f"progress: done, backed up {len(records)}, failed {len(failures)} "
+                f"({elapsed})",
+                file=sys.stderr,
+            )
+        return completed_paths, records, failures
+    finally:
+        if backup_lock is not None:
+            release_backup_lock(backup_lock)
 
 
 def _backup_one(
@@ -879,6 +886,56 @@ def _run_git_bundle_create(
         stdout="",
         stderr="".join(stderr_chunks),
     )
+
+
+_BACKUP_LOCK_NAME = ".projjan-backup.lock"
+_BACKUP_LOCK_STALE_SECONDS = 2 * 60 * 60
+
+
+def acquire_backup_lock(dest: Path) -> Path:
+    """Serialize backups into one destination directory (CR-272).
+
+    Creates a lock file with O_EXCL and fails fast when another live run holds
+    it. Locks older than two hours are treated as stale and replaced. Returns
+    the lock path; callers must release it in a finally block.
+    """
+    dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = dest / _BACKUP_LOCK_NAME
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age > _BACKUP_LOCK_STALE_SECONDS:
+                try:
+                    lock.unlink()
+                except OSError:
+                    pass
+                continue
+            raise ValueError(
+                f"another backup is running for {dest}; "
+                f"remove {lock} if the previous run crashed"
+            ) from None
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+        return lock
+    raise ValueError(
+        f"another backup is running for {dest}; "
+        f"remove {lock} if the previous run crashed"
+    )
+
+
+def release_backup_lock(lock: Path) -> None:
+    try:
+        lock.unlink()
+    except OSError:
+        # Cleanup errors must never mask an in-flight exception (CR-272).
+        pass
 
 
 def _describe_backup_write_error(path: Path, exc: OSError) -> str:

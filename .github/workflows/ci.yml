@@ -172,11 +172,13 @@ jobs:
           python-version: "3.12"
       - run: python scripts/check_release_consistency.py
 
-  # CR-153 / V-01: informational only — no coverage threshold; failures do not block merges.
+  # CR-273 / V-01: gating thresholds (Python >=85%, Rust lines >=85%).
   coverage:
-    name: Coverage baseline (non-gating)
+    name: Coverage gate (Python >=85%, Rust lines >=85%)
     runs-on: ubuntu-24.04
-    continue-on-error: true
+    env:
+      COVERAGE_PY_MIN: "85"
+      COVERAGE_RUST_MIN: "85"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

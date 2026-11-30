@@ -10,8 +10,10 @@ from typing import Iterable, Sequence
 
 from proj_janitor import __version__
 from proj_janitor.backup import (
+    acquire_backup_lock,
     archive_space_insufficient,
     available_disk_bytes,
+    release_backup_lock,
     estimate_archive_stats,
     find_unsafe_archive_paths,
     format_insecure_dest_refusal,
@@ -1018,37 +1020,47 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 def _retain_after_backup(backup_root: Path, keep: int, yes: bool) -> int:
     """Apply automatic retention after a backup, mirroring the Rust behavior."""
-    try:
-        plan = build_retention_plan(backup_root, keep)
-    except (OSError, RetentionError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    files = list(plan.files)
-    if not files:
-        return 0
-    total = sum(item.size_bytes for item in files)
-    print(f"Retention (keep {keep}):")
-    for item in files:
-        print(f"  [{item.kind}] {item.path}")
-    print(f"{len(files)} file(s), {human_size(total)} would be removed.")
-    if not yes:
-        if not sys.stdin.isatty():
-            print("Non-interactive; skipping retention (use --yes to delete).")
-            return 0
+    backup_lock = None
+    if backup_root.exists():
         try:
-            answer = input(f"Delete {len(files)} file(s)? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer not in {"y", "yes"}:
-            print("Retention skipped.")
+            backup_lock = acquire_backup_lock(backup_root)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    try:
+        try:
+            plan = build_retention_plan(backup_root, keep)
+        except (OSError, RetentionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        files = list(plan.files)
+        if not files:
             return 0
-    warn_backup_keep_deletes(len(files))
-    result = apply_retention_plan(plan)
-    print(f"Deleted {len(result.deleted)} file(s).")
-    for err in result.errors:
-        print(f"error: {err}", file=sys.stderr)
-    return 1 if result.errors else 0
-
+        total = sum(item.size_bytes for item in files)
+        print(f"Retention (keep {keep}):")
+        for item in files:
+            print(f"  [{item.kind}] {item.path}")
+        print(f"{len(files)} file(s), {human_size(total)} would be removed.")
+        if not yes:
+            if not sys.stdin.isatty():
+                print("Non-interactive; skipping retention (use --yes to delete).")
+                return 0
+            try:
+                answer = input(f"Delete {len(files)} file(s)? [y/N] ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer not in {"y", "yes"}:
+                print("Retention skipped.")
+                return 0
+        warn_backup_keep_deletes(len(files))
+        result = apply_retention_plan(plan)
+        print(f"Deleted {len(result.deleted)} file(s).")
+        for err in result.errors:
+            print(f"error: {err}", file=sys.stderr)
+        return 1 if result.errors else 0
+    finally:
+        if backup_lock is not None:
+            release_backup_lock(backup_lock)
 
 def _cmd_backup(args: argparse.Namespace) -> int:
     warn_include_unmarked(args.include_unmarked)
@@ -1935,104 +1947,115 @@ def _cmd_prune(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    backup_lock = None
+    if args.apply and args.backup_root.exists():
+        try:
+            backup_lock = acquire_backup_lock(args.backup_root)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     try:
-        plan = build_retention_plan(args.backup_root, keep)
-    except (OSError, RetentionError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        try:
+            plan = build_retention_plan(args.backup_root, keep)
+        except (OSError, RetentionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
-    files = plan.files
-    if not args.apply:
-        if args.json:
-            print(
-                json.dumps(
-                    {"dry_run": True, **_retention_plan_json(plan)},
-                    ensure_ascii=False,
-                    indent=2,
+        files = plan.files
+        if not args.apply:
+            if args.json:
+                print(
+                    json.dumps(
+                        {"dry_run": True, **_retention_plan_json(plan)},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
                 )
-            )
-        elif files:
-            print(f"Prune plan for {plan.backup_root} (keep {plan.keep} per project):")
+            elif files:
+                print(f"Prune plan for {plan.backup_root} (keep {plan.keep} per project):")
+                for item in files:
+                    print(f"  [{item.kind}] {item.path}")
+                print(
+                    f"{len(plan.manifests)} manifest(s), {len(plan.artifacts)} artifact(s), "
+                    f"{human_size(sum(item.size_bytes for item in files))} reclaimable."
+                )
+                print("Dry run. Re-run with --apply to delete these files.")
+            else:
+                print("Nothing to prune.")
+            return 0
+
+        if not files:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": False,
+                            **_retention_plan_json(plan),
+                            "deleted": [],
+                            "errors": [],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print("Nothing to prune.")
+            return 0
+        warn_prune_apply_deletes(len(files))
+        if args.json and not args.yes:
+            print("error: --yes is required for prune --apply with --json", file=sys.stderr)
+            return 2
+        if not args.json:
+            print("Files to delete:")
             for item in files:
                 print(f"  [{item.kind}] {item.path}")
-            print(
-                f"{len(plan.manifests)} manifest(s), {len(plan.artifacts)} artifact(s), "
-                f"{human_size(sum(item.size_bytes for item in files))} reclaimable."
-            )
-            print("Dry run. Re-run with --apply to delete these files.")
-        else:
-            print("Nothing to prune.")
-        return 0
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "error: refusing to prune without --yes in a non-interactive session",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                answer = input(f"Delete {len(files)} file(s)? [y/N] ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer not in {"y", "yes"}:
+                print("Aborted.")
+                return 2
 
-    if not files:
+        result = apply_retention_plan(plan, progress=progress)
         if args.json:
             print(
                 json.dumps(
                     {
                         "dry_run": False,
                         **_retention_plan_json(plan),
-                        "deleted": [],
-                        "errors": [],
+                        "deleted": [
+                            {
+                                "project": item.project,
+                                "kind": item.kind,
+                                "path": str(item.path),
+                            }
+                            for item in result.deleted
+                        ],
+                        "errors": list(result.errors),
                     },
                     ensure_ascii=False,
                     indent=2,
                 )
             )
         else:
-            print("Nothing to prune.")
-        return 0
-    warn_prune_apply_deletes(len(files))
-    if args.json and not args.yes:
-        print("error: --yes is required for prune --apply with --json", file=sys.stderr)
-        return 2
-    if not args.json:
-        print("Files to delete:")
-        for item in files:
-            print(f"  [{item.kind}] {item.path}")
-    if not args.yes:
-        if not sys.stdin.isatty():
             print(
-                "error: refusing to prune without --yes in a non-interactive session",
-                file=sys.stderr,
+                f"Deleted {len(result.deleted)} file(s), "
+                f"freed {human_size(sum(item.size_bytes for item in result.deleted))}."
             )
-            return 2
-        try:
-            answer = input(f"Delete {len(files)} file(s)? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer not in {"y", "yes"}:
-            print("Aborted.")
-            return 2
-
-    result = apply_retention_plan(plan, progress=progress)
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "dry_run": False,
-                    **_retention_plan_json(plan),
-                    "deleted": [
-                        {
-                            "project": item.project,
-                            "kind": item.kind,
-                            "path": str(item.path),
-                        }
-                        for item in result.deleted
-                    ],
-                    "errors": list(result.errors),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-    else:
-        print(
-            f"Deleted {len(result.deleted)} file(s), "
-            f"freed {human_size(sum(item.size_bytes for item in result.deleted))}."
-        )
-        for error in result.errors:
-            print(f"error: {error}", file=sys.stderr)
-    return 1 if result.errors else 0
+            for error in result.errors:
+                print(f"error: {error}", file=sys.stderr)
+        return 1 if result.errors else 0
+    finally:
+        if backup_lock is not None:
+            release_backup_lock(backup_lock)
 
 
 def _retention_plan_json(plan: RetentionPlan) -> dict:

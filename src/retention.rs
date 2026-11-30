@@ -75,6 +75,12 @@ pub(crate) fn prune_cmd(
     progress: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    // Serialize pruning with backups on the same destination (CR-272).
+    let _dest_lock = if backup_root.exists() {
+        Some(crate::backup::DestLock::acquire(backup_root)?)
+    } else {
+        None
+    };
     let plan = plan_retention(backup_root, keep)?;
     let files: Vec<_> = plan
         .manifests

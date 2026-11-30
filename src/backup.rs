@@ -405,9 +405,14 @@ pub(crate) fn backup_cmd(
             project.path.display()
         );
     }
-    if !dry {
+    // Serialize real backups per destination after the inside-project check;
+    // dry runs create nothing.
+    let _dest_lock = if dry {
+        None
+    } else {
         create_private_dir(&dest)?;
-    }
+        Some(DestLock::acquire(&dest)?)
+    };
     let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let total = projects.len();
     let progress_started = progress.then(std::time::Instant::now);
@@ -1023,6 +1028,63 @@ pub(crate) fn backup_cmd(
         retention::retain_after_backup(&dest, keep, yes)?;
     }
     Ok(())
+}
+
+pub(crate) const DEST_LOCK_NAME: &str = ".projjan-backup.lock";
+const DEST_LOCK_STALE_SECS: u64 = 2 * 60 * 60;
+
+/// Exclusive destination lock (CR-272); removed on drop. Stale locks older
+/// than two hours are replaced so a crashed run does not block forever.
+pub(crate) struct DestLock {
+    path: PathBuf,
+}
+
+impl DestLock {
+    pub(crate) fn acquire(dest: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(dest)?;
+        let path = dest.join(DEST_LOCK_NAME);
+        for _ in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > DEST_LOCK_STALE_SECS);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "another backup is running for {}; remove {} if the previous run crashed",
+                        dest.display(),
+                        path.display()
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!(
+            "another backup is running for {}; remove {} if the previous run crashed",
+            dest.display(),
+            dest.join(DEST_LOCK_NAME).display()
+        )
+    }
+}
+
+impl Drop for DestLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub(crate) fn describe_backup_write_error(error: &anyhow::Error, path: &Path) -> String {
