@@ -1118,4 +1118,67 @@ with tempfile.TemporaryDirectory(prefix="projjan-interop-") as temporary:
             path.name for path in chain_roots[1].iterdir()
         )
 
+    # scan/clean/prune/init JSON contracts on identical inputs (CR-271).
+    contract_root = root / "contract"
+    contract_root.mkdir()
+    contract_project = contract_root / "app"
+    contract_project.mkdir()
+    (contract_project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (contract_project / "data.txt").write_text("payload\n", encoding="utf-8")
+    artifact_dir = contract_project / "node_modules" / "pkg"
+    artifact_dir.mkdir(parents=True)
+    (artifact_dir / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
+
+    scan_results = []
+    clean_results = []
+    for tool, command in (
+        ("python", [sys.executable, "-m", "proj_janitor"]),
+        ("rust", [str(RUST_CLI)]),
+    ):
+        scan_results.append(json.loads(run([*command, "scan", str(contract_root), "--json"])))
+        clean_results.append(json.loads(run([*command, "clean", str(contract_root), "--json"])))
+    # `last_modified` may serialize with microsecond (Python) or nanosecond
+    # (Rust) precision for the same mtime; the contract is ISO 8601, so drop
+    # that one volatile field and require the rest to match exactly.
+    def without_timestamp(items):
+        stripped = []
+        for item in items:
+            item = dict(item)
+            item.pop("last_modified", None)
+            stripped.append(item)
+        return stripped
+
+    assert without_timestamp(scan_results[0]) == without_timestamp(scan_results[1]), (
+        "scan JSON differs",
+        scan_results,
+    )
+    assert clean_results[0] == clean_results[1], ("clean JSON differs", clean_results)
+
+    contract_dest = root / "contract-backups"
+    run([
+        sys.executable, "-m", "proj_janitor", "backup", str(contract_project),
+        "--backup-dest", str(contract_dest), "--always-archive",
+    ])
+    prune_results = []
+    for command in ([sys.executable, "-m", "proj_janitor"], [str(RUST_CLI)]):
+        prune_results.append(json.loads(run([
+            *command, "prune", str(contract_dest), "--keep", "1", "--json",
+        ])))
+    assert prune_results[0] == prune_results[1], ("prune JSON differs", prune_results)
+
+    init_results = []
+    for tool, command in (
+        ("python", [sys.executable, "-m", "proj_janitor"]),
+        ("rust", [str(RUST_CLI)]),
+    ):
+        init_dir = root / f"init-{tool}"
+        init_dir.mkdir()
+        payload = json.loads(run([*command, "init", "--dir", str(init_dir), "--json"]))
+        assert set(payload) == {"path", "written"}, payload
+        assert payload["written"] is True
+        assert Path(payload["path"]).name == ".proj-janitor.toml"
+        assert Path(payload["path"]).is_file()
+        init_results.append(payload)
+    assert len(init_results) == 2
+
 print("Python and Rust schema v2 archive/Git bundle/retention compatibility passed.")
