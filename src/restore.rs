@@ -14,11 +14,35 @@ use std::{
     os::unix::process::CommandExt,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// In-process timeout override used by tests; 0 means "use the default".
+static GIT_TIMEOUT_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_git_timeout_override(seconds: u64) {
+    GIT_TIMEOUT_OVERRIDE.store(seconds, Ordering::Relaxed);
+}
+
+/// Git command timeout. `PROJJAN_GIT_TIMEOUT_SECONDS` overrides the 600s
+/// default (clamped to >= 1s); primarily a slow-network knob and test hook.
+fn git_timeout() -> Duration {
+    let override_seconds = GIT_TIMEOUT_OVERRIDE.load(Ordering::Relaxed);
+    let seconds = if override_seconds >= 1 {
+        override_seconds
+    } else {
+        std::env::var("PROJJAN_GIT_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds >= 1)
+            .unwrap_or(GIT_TIMEOUT.as_secs())
+    };
+    Duration::from_secs(seconds)
+}
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::{
@@ -3016,7 +3040,8 @@ fn restore_git_bundle(
     result
 }
 
-struct GitRun {
+#[derive(Debug)]
+pub(crate) struct GitRun {
     status: ExitStatus,
     stderr: String,
 }
@@ -3068,7 +3093,7 @@ fn run_git_with_timeout(
     run_git_with_timeout_opts(command, project, operation, false)
 }
 
-fn run_git_with_timeout_opts(
+pub(crate) fn run_git_with_timeout_opts(
     command: &mut Command,
     project: &str,
     operation: &str,
@@ -3102,7 +3127,8 @@ fn run_git_with_timeout_opts(
         }
         output
     });
-    let deadline = Instant::now() + GIT_TIMEOUT;
+    let timeout = git_timeout();
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -3124,7 +3150,7 @@ fn run_git_with_timeout_opts(
             let _ = reader.join();
             anyhow::bail!(
                 "git {operation} timed out after {} seconds for {project}",
-                GIT_TIMEOUT.as_secs()
+                timeout.as_secs()
             );
         }
         thread::sleep(Duration::from_millis(100));

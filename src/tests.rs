@@ -17,8 +17,8 @@ use crate::project::{
     github_url, inspect, inspect_bundle_recovery, inspect_recovery, verify_local_tags,
 };
 use crate::restore::{
-    RemoteProbe, estimated_restore_bytes, probe_lfs_batch_for_test, probe_remote, redact_remote,
-    restore_cmd, validate_git_restore,
+    RemoteProbe, RestoreInterrupted, estimated_restore_bytes, probe_lfs_batch_for_test,
+    probe_remote, redact_remote, restore_cmd, run_git_with_timeout_opts, validate_git_restore,
 };
 use crate::retention::{apply_retention_plan, plan_retention};
 use flate2::{Compression, write::GzEncoder};
@@ -3402,4 +3402,93 @@ fn concurrent_manifest_collision_message_is_actionable() {
     let other = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     let message = describe_backup_write_error(&other, path);
     assert!(!message.contains("another process"), "{message}");
+}
+
+#[cfg(unix)]
+fn fake_git_path(bin_dir: &Path) -> String {
+    let original = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths: Vec<PathBuf> = vec![bin_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&original).filter(|p| p != bin_dir));
+    std::env::join_paths(paths)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn write_hanging_fake_git(bin_dir: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\n\"$SOAK_PYTHON\" -c \"import time\nwhile True:\n open(r'{}', 'a').write('x')\n time.sleep(0.01)\" &\nwait\n",
+        marker.display(),
+    );
+    let path = bin_dir.join("git");
+    fs::write(&path, script).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn git_timeout_and_interrupt_handling() {
+    // One sequential test for both process-wide signal paths: a parallel
+    // SIGTERM in this process would race the other phases.
+    use crate::restore::set_git_timeout_override;
+    use std::time::{Duration, Instant};
+
+    let temp = TestDir::new();
+    let bin_dir = temp.0.join("bin");
+    let marker = temp.0.join("child-output");
+    fs::create_dir_all(&bin_dir).unwrap();
+    write_hanging_fake_git(&bin_dir, &marker);
+    let python = "python3".to_owned();
+
+    // Phase 1: the shortened deadline fires and the process group dies.
+    set_git_timeout_override(1);
+    let mut command = Command::new("git");
+    command
+        .arg("status")
+        .env("PATH", fake_git_path(&bin_dir))
+        .env("SOAK_PYTHON", &python);
+    let started = Instant::now();
+    let error = run_git_with_timeout_opts(&mut command, "demo", "status", false)
+        .expect_err("hanging git must time out");
+    set_git_timeout_override(0);
+    let text = format!("{error:#}");
+    assert!(text.contains("timed out after 1 seconds"), "{text}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "1s override did not shorten the deadline"
+    );
+    assert!(marker.is_file(), "fake git child never ran");
+    let size = fs::metadata(&marker).unwrap().len();
+    std::thread::sleep(Duration::from_millis(300));
+    let after = fs::metadata(&marker).unwrap().len();
+    assert_eq!(size, after, "process group was not killed");
+
+    // Phase 2: SIGTERM while git runs reports RestoreInterrupted.
+    fs::remove_file(&marker).unwrap();
+    set_git_timeout_override(0);
+    let signal_thread = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(400));
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGTERM);
+        }
+    });
+    let mut command = Command::new("git");
+    command
+        .arg("status")
+        .env("PATH", fake_git_path(&bin_dir))
+        .env("SOAK_PYTHON", &python);
+    let result = run_git_with_timeout_opts(&mut command, "demo", "status", false);
+    signal_thread.join().unwrap();
+    let error = result.expect_err("interrupted git must fail");
+    let interrupted = error
+        .downcast_ref::<RestoreInterrupted>()
+        .expect("expected RestoreInterrupted");
+    assert_eq!(interrupted.0, libc::SIGTERM);
+    let size = fs::metadata(&marker).unwrap().len();
+    std::thread::sleep(Duration::from_millis(300));
+    let after = fs::metadata(&marker).unwrap().len();
+    assert_eq!(size, after, "interrupted process group was not killed");
 }

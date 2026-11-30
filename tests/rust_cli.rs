@@ -1293,6 +1293,78 @@ fn encrypted_same_second_backups_get_matching_names() {
 }
 
 #[test]
+#[cfg(unix)]
+fn git_timeout_env_var_fires_from_cli() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TestDir::new();
+    let bin_dir = temp.0.join("bin");
+    let marker = temp.0.join("child-output");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let script = format!(
+        "#!/bin/sh\n\"$SOAK_PYTHON\" -c \"import time\nwhile True:\n open(r'{}', 'a').write('x')\n time.sleep(0.01)\" &\nwait\n",
+        marker.display(),
+    );
+    let fake_git = bin_dir.join("git");
+    fs::write(&fake_git, script).unwrap();
+    let mut perms = fs::metadata(&fake_git).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_git, perms).unwrap();
+
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths: Vec<PathBuf> = vec![bin_dir.clone()];
+    paths
+        .extend(std::env::split_paths(&original_path).filter(|p| p.as_path() != bin_dir.as_path()));
+    let fake_path = std::env::join_paths(paths).unwrap();
+
+    let manifest = temp.0.join("git-manifest.json");
+    fs::write(
+        &manifest,
+        serde_json::json!({
+            "schema_version": 2,
+            "created_at": "2026-11-30T00:00:00+00:00",
+            "tool": "proj-janitor",
+            "version": "0.7.120",
+            "include_artifacts": false,
+            "always_archive": false,
+            "records": [{
+                "project": "demo",
+                "source": temp.0.join("demo").to_string_lossy(),
+                "strategy": "git",
+                "archive": null,
+                "archive_bytes": 0,
+                "source_bytes": 0,
+                "sha256": null,
+                "remote_url": "https://example.com/team/demo.git",
+                "commit": "a".repeat(40),
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .arg("restore")
+        .arg(&manifest)
+        .arg("--dest")
+        .arg(temp.0.join("restored"))
+        .arg("--yes")
+        .arg("--no-verify")
+        .env("PATH", &fake_path)
+        .env("PROJJAN_GIT_TIMEOUT_SECONDS", "1")
+        .env("SOAK_PYTHON", "python3")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("timed out after 1 seconds"), "{stderr}");
+    assert!(
+        started.elapsed().as_secs() < 30,
+        "env override did not shorten the CLI deadline"
+    );
+}
+
+#[test]
 fn first_incremental_backup_is_a_full_snapshot() {
     let temp = TestDir::new();
     let project = temp.0.join("app");
