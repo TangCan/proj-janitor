@@ -2309,6 +2309,18 @@ class CliTests(unittest.TestCase):
                 err, r"progress: done, backed up 2, failed 0 \(\d+s\)"
             )
 
+    def test_init_json_outputs_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code, out, err = run_cli("init", "--dir", str(directory), "--json")
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["written"], True)
+            self.assertEqual(
+                Path(payload["path"]), directory / ".proj-janitor.toml"
+            )
+            self.assertTrue((directory / ".proj-janitor.toml").is_file())
+
     def test_init_writes_starter_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

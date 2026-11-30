@@ -911,6 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="overwrite an existing .proj-janitor.toml",
     )
+    init.add_argument("--json", action="store_true", help="emit JSON")
     return parser
 
 
@@ -920,7 +921,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"Wrote {path}")
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {"path": str(path), "written": True},
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"Wrote {path}")
     return 0
 
 

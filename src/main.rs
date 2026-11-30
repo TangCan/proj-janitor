@@ -409,6 +409,9 @@ enum Action {
         /// Overwrite an existing .proj-janitor.toml
         #[arg(long)]
         force: bool,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -971,9 +974,19 @@ fn run() -> anyhow::Result<()> {
                 json,
             )
         }
-        Action::Init { dir, force } => {
+        Action::Init { dir, force, json } => {
             let path = init::init_config(&dir, force)?;
-            println!("Wrote {}", path.display());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "path": path.display().to_string(),
+                        "written": true,
+                    }))?
+                );
+            } else {
+                println!("Wrote {}", path.display());
+            }
             Ok(())
         }
     }

@@ -6952,6 +6952,29 @@ fn backup_progress_reports_per_project() {
 }
 
 #[test]
+fn init_json_outputs_path() {
+    let temp = TestDir::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_projjan"))
+        .args(["init", "--dir"])
+        .arg(&temp.0)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["written"], true);
+    assert_eq!(
+        PathBuf::from(payload["path"].as_str().unwrap()),
+        temp.0.join(".proj-janitor.toml")
+    );
+    assert!(temp.0.join(".proj-janitor.toml").is_file());
+}
+
+#[test]
 fn init_writes_starter_config() {
     let temp = TestDir::new();
     let dir = temp.0.join("cfg-home");
