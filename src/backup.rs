@@ -897,7 +897,11 @@ pub(crate) fn backup_cmd(
                     if let Some(identity) = archive_identity.take() {
                         remove_file_if_same(&archive_path, identity);
                     }
-                    eprintln!("error: {}: cannot write manifest: {e}", p.name);
+                    eprintln!(
+                        "error: {}: cannot write manifest: {}",
+                        p.name,
+                        describe_backup_write_error(&e, &manifest_path)
+                    );
                     failed = true;
                     failed_count += 1;
                     continue;
@@ -1019,6 +1023,18 @@ pub(crate) fn backup_cmd(
         retention::retain_after_backup(&dest, keep, yes)?;
     }
     Ok(())
+}
+
+pub(crate) fn describe_backup_write_error(error: &anyhow::Error, path: &Path) -> String {
+    if let Some(io_error) = error.downcast_ref::<std::io::Error>()
+        && io_error.kind() == std::io::ErrorKind::AlreadyExists
+    {
+        return format!(
+            "backup destination is being written by another process ({}); retry after it finishes",
+            path.display()
+        );
+    }
+    format!("{error:#}")
 }
 
 fn maybe_encrypt_payload(

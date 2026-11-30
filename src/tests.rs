@@ -3388,3 +3388,18 @@ fn validate_archive_for_verify_rejects_traversal() {
         .expect_err("traversal must be rejected");
     assert!(error.to_string().contains("unsafe archive path"), "{error}");
 }
+
+#[test]
+fn concurrent_manifest_collision_message_is_actionable() {
+    use crate::backup::describe_backup_write_error;
+
+    let path = Path::new("/tmp/backups/app/manifest-20260101-000000.json");
+    let exists = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    let message = describe_backup_write_error(&exists, path);
+    assert!(message.contains("another process"), "{message}");
+    assert!(message.contains("retry after it finishes"), "{message}");
+
+    let other = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    let message = describe_backup_write_error(&other, path);
+    assert!(!message.contains("another process"), "{message}");
+}

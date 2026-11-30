@@ -464,7 +464,12 @@ def run_backup(
         except OSError as exc:
             if manifest_identity is not None:
                 _discard_partial_file_if_same(manifest_path, manifest_identity)
-            failures.append((plan.project.name, str(exc)))
+            failures.append(
+                (
+                    plan.project.name,
+                    _describe_backup_write_error(manifest_path, exc),
+                )
+            )
             continue
         except BaseException:
             if manifest_identity is not None:
@@ -874,6 +879,16 @@ def _run_git_bundle_create(
         stdout="",
         stderr="".join(stderr_chunks),
     )
+
+
+def _describe_backup_write_error(path: Path, exc: OSError) -> str:
+    """Return an actionable message for exclusive-create collisions (CR-266)."""
+    if isinstance(exc, FileExistsError):
+        return (
+            "backup destination is being written by another process "
+            f"({path}); retry after it finishes"
+        )
+    return str(exc)
 
 
 def _backup_project_with_identity(

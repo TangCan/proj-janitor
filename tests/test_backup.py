@@ -882,6 +882,20 @@ class BackupTests(unittest.TestCase):
             )
             self.assertIn("1 git_bundle plan(s) unchecked", stderr.getvalue())
 
+    def test_concurrent_manifest_collision_message(self) -> None:
+        from proj_janitor.backup import _describe_backup_write_error
+
+        message = _describe_backup_write_error(
+            Path("/tmp/backups/app/manifest-20260101-000000.json"),
+            FileExistsError(17, "File exists"),
+        )
+        self.assertIn("another process", message)
+        self.assertIn("retry after it finishes", message)
+        other = _describe_backup_write_error(
+            Path("/tmp/x"), PermissionError(13, "Permission denied")
+        )
+        self.assertEqual(other, "[Errno 13] Permission denied")
+
     def test_batch_run_isolates_project_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
