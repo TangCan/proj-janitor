@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import random
 import io
 import os
 import shutil
@@ -1180,5 +1181,107 @@ with tempfile.TemporaryDirectory(prefix="projjan-interop-") as temporary:
         assert Path(payload["path"]).is_file()
         init_results.append(payload)
     assert len(init_results) == 2
+
+    # Bounded differential fuzz: random boundary/hostile archives must get the
+    # same accept/reject verdict from both restores, and equal trees when
+    # accepted (CR-275). Deterministic seed keeps failures reproducible.
+    fuzz_names = [
+        "demo/file{n}.txt",
+        "demo/../escape{n}.txt",
+        "/abs/escape{n}.txt",
+        "demo/CON.txt",
+        "demo/LPT1.txt",
+        "demo/file{n}.",
+        "demo/a\u2028b{n}",
+        "demo/soft\u00adhyphen{n}",
+        "demo/" + "x" * 120 + "/f{n}.txt",
+        "demo\\..\\escape{n}.txt",
+    ]
+
+    def build_fuzz_archive(path, rng):
+        with tarfile.open(path, "w:gz") as tar:
+            kind = rng.randrange(4)
+            name = rng.choice(fuzz_names).format(n=rng.randrange(10))
+            if kind == 0:
+                payload = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 32)))
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = rng.choice([0o644, 0o755, 0o600])
+                tar.addfile(info, io.BytesIO(payload))
+            elif kind == 1:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            elif kind == 2:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.SYMTYPE
+                info.linkname = rng.choice(
+                    ["file.txt", "../escape.txt", "/etc/passwd", "demo/inner"]
+                )
+                tar.addfile(info)
+            else:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+
+    def fuzz_snapshot(root):
+        if not root.exists():
+            return None
+        result = {}
+        for path in sorted(root.rglob("*")):
+            rel = str(path.relative_to(root))
+            if path.is_symlink():
+                result[rel] = ("link", os.readlink(path))
+            elif path.is_file():
+                result[rel] = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+            elif path.is_dir():
+                result[rel] = ("dir", "")
+        return result
+
+    fuzz_rng = random.Random(20261130)
+    for index in range(30):
+        archive = root / f"fuzz-{index}.tar.gz"
+        build_fuzz_archive(archive, fuzz_rng)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        manifest = root / f"fuzz-{index}.json"
+        manifest.write_text(json.dumps({
+            "schema_version": 2,
+            "created_at": "2026-11-30T00:00:00+00:00",
+            "tool": "proj-janitor",
+            "version": "0.1.122",
+            "include_artifacts": False,
+            "always_archive": True,
+            "records": [{
+                "project": "demo",
+                "source": str(root / "demo"),
+                "strategy": "archive",
+                "archive": str(archive),
+                "sha256": digest,
+                "archive_bytes": archive.stat().st_size,
+                "source_bytes": 0,
+            }],
+        }), encoding="utf-8")
+        outcomes = []
+        for tool, command in (
+            ("python", [sys.executable, "-m", "proj_janitor"]),
+            ("rust", [str(RUST_CLI)]),
+        ):
+            destination = root / f"fuzz-{index}-{tool}"
+            result = subprocess.run(
+                [*command, "restore", str(manifest), "--dest", str(destination), "--yes"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            outcomes.append((result.returncode, destination))
+        py_ok = outcomes[0][0] == 0
+        rs_ok = outcomes[1][0] == 0
+        assert py_ok == rs_ok, (
+            f"fuzz case {index}: verdict differs py={outcomes[0][0]} rust={outcomes[1][0]}"
+        )
+        if py_ok:
+            assert fuzz_snapshot(outcomes[0][1]) == fuzz_snapshot(outcomes[1][1]), (
+                f"fuzz case {index}: extracted trees differ"
+            )
 
 print("Python and Rust schema v2 archive/Git bundle/retention compatibility passed.")
