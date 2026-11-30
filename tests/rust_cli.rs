@@ -762,7 +762,7 @@ fn verify_rejects_encrypted_base_with_different_passphrase() {
         "base with a different passphrase must fail verify"
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("cannot decrypt incremental base archive"),
+        String::from_utf8_lossy(&output.stderr).contains("incremental base archive"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

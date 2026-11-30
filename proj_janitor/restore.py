@@ -1405,6 +1405,13 @@ def _verify_incremental_chain(
                         f"cannot decrypt incremental base archive "
                         f"{base_archive}: {exc}"
                     ) from exc
+                except RestoreError as exc:
+                    # A wrong passphrase can decrypt to garbage instead of
+                    # failing padding checks; keep the same context.
+                    raise RestoreError(
+                        f"cannot verify incremental base archive "
+                        f"{base_archive}: {exc}"
+                    ) from exc
                 finally:
                     if base_temp is not None:
                         cleanup_decrypt_temp(base_temp)

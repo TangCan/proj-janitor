@@ -490,7 +490,14 @@ fn verify_incremental_chain(
                 if let Some(parent) = decrypted.parent() {
                     let _ = std::fs::remove_dir_all(parent);
                 }
-                outcome?;
+                // A wrong passphrase can decrypt to garbage instead of failing
+                // padding checks; both paths must report the same context.
+                outcome.map_err(|error| {
+                    anyhow::anyhow!(
+                        "cannot verify incremental base archive {}: {error}",
+                        base_archive.display()
+                    )
+                })?;
             } else {
                 eprintln!(
                     "warning: {}: encrypted incremental base {base_name} verified by ciphertext only",
