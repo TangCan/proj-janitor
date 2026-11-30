@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Bounded soak test for V-02: repeated backup/verify/restore cycles (CR-258/CR-259).
-# Usage: scripts/soak.sh [cycles] [python|rust|both] [full|incremental|encrypted|bundle|prune]
+# Usage: scripts/soak.sh [cycles] [python|rust|both] [full|incremental|encrypted|bundle|prune|mixed]
 # Defaults: 50 cycles, both implementations, full mode.
 # Each cycle overwrites a file, backs up with --keep 5 --yes, verifies the latest
 # manifest, restores to a fresh directory, checks content, then removes it.
 # Modes: full, incremental (delta chain), encrypted (openssl), bundle (git bundle
-# strategy), prune (backup then prune --apply --keep 5).
+# strategy), prune (backup then prune --apply --keep 5), mixed (rotates
+# plain/encrypted and full/incremental snapshots in one destination).
 # Fails on: non-zero CLI exit, wrong restored content, stray temp dirs, a
 # manifest count above the retention bound (full/encrypted), or dangling
 # archives in an incremental chain.
@@ -28,9 +29,9 @@ if [ "$cycles" -lt 1 ]; then
   exit 2
 fi
 case "$mode" in
-  full|incremental|encrypted|bundle|prune) ;;
+  full|incremental|encrypted|bundle|prune|mixed) ;;
   *)
-    echo "mode must be full, incremental, encrypted, bundle, or prune: $mode" >&2
+    echo "mode must be full, incremental, encrypted, bundle, prune, or mixed: $mode" >&2
     exit 2
     ;;
 esac
@@ -38,7 +39,7 @@ if [ "$mode" = "bundle" ] && ! command -v git >/dev/null 2>&1; then
   echo "bundle soak requires git in PATH" >&2
   exit 1
 fi
-if [ "$mode" = "encrypted" ] && ! command -v openssl >/dev/null 2>&1; then
+if { [ "$mode" = "encrypted" ] || [ "$mode" = "mixed" ]; } && ! command -v openssl >/dev/null 2>&1; then
   echo "encrypted soak requires openssl in PATH" >&2
   exit 1
 fi
@@ -92,6 +93,10 @@ run_impl() {
   esac
   local verify_args=()
   local restore_args=()
+  if [ "$mode" = "mixed" ]; then
+    verify_args+=(--decrypt-passphrase-file "$passphrase")
+    restore_args+=(--decrypt-passphrase-file "$passphrase")
+  fi
   case "$mode" in
     incremental) backup_args+=(--incremental) ;;
     encrypted)
@@ -108,8 +113,19 @@ run_impl() {
       git -C "$project" add . >/dev/null 2>&1
       git -C "$project" commit -q -m "cycle $i" >/dev/null 2>&1
     fi
+    local cycle_args=("${backup_args[@]}")
+    if [ "$mode" = "mixed" ]; then
+      # Rotate plain full, plain incremental, encrypted full, encrypted
+      # incremental so retention and chain protection see mixed snapshots.
+      case $((i % 4)) in
+        1) cycle_args=(--always-archive --keep 5 --yes) ;;
+        2) cycle_args=(--always-archive --keep 5 --yes --incremental) ;;
+        3) cycle_args=(--always-archive --keep 5 --yes --encrypt-passphrase-file "$passphrase") ;;
+        0) cycle_args=(--always-archive --keep 5 --yes --incremental --encrypt-passphrase-file "$passphrase") ;;
+      esac
+    fi
     "${command[@]}" backup "$project" --backup-dest "$dest" \
-      "${backup_args[@]}" >/dev/null 2>&1
+      "${cycle_args[@]}" >/dev/null 2>&1
     if [ "$mode" = "prune" ]; then
       "${command[@]}" prune "$dest" --keep 5 --apply --yes >/dev/null 2>&1
     fi
@@ -128,11 +144,11 @@ run_impl() {
 
   local manifests
   manifests="$(find "$dest/soak" -maxdepth 1 -name 'manifest-*.json' | wc -l)"
-  if [ "$mode" != "incremental" ] && [ "$manifests" -gt 5 ]; then
+  if [ "$mode" != "incremental" ] && [ "$mode" != "mixed" ] && [ "$manifests" -gt 5 ]; then
     echo "FAIL: $label/$mode kept $manifests manifests (expected <= 5)" >&2
     exit 1
   fi
-  if [ "$mode" = "incremental" ]; then
+  if [ "$mode" = "incremental" ] || [ "$mode" = "mixed" ]; then
     # Every retained manifest must still reference an existing archive.
     local missing=0
     while IFS= read -r manifest; do
