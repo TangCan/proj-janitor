@@ -21,7 +21,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// In-process timeout override used by tests; 0 means "use the default".
 static GIT_TIMEOUT_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_git_timeout_override(seconds: u64) {
     GIT_TIMEOUT_OVERRIDE.store(seconds, Ordering::Relaxed);
 }
