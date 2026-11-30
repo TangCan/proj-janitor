@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Bounded soak test for V-02: repeated backup/verify/restore cycles (CR-258/CR-259).
-# Usage: scripts/soak.sh [cycles] [python|rust|both] [full|incremental|encrypted]
+# Usage: scripts/soak.sh [cycles] [python|rust|both] [full|incremental|encrypted|bundle|prune]
 # Defaults: 50 cycles, both implementations, full mode.
 # Each cycle overwrites a file, backs up with --keep 5 --yes, verifies the latest
 # manifest, restores to a fresh directory, checks content, then removes it.
-# Modes: full (archive snapshots), incremental (delta chain), encrypted (openssl).
+# Modes: full, incremental (delta chain), encrypted (openssl), bundle (git bundle
+# strategy), prune (backup then prune --apply --keep 5).
 # Fails on: non-zero CLI exit, wrong restored content, stray temp dirs, a
 # manifest count above the retention bound (full/encrypted), or dangling
 # archives in an incremental chain.
@@ -27,12 +28,16 @@ if [ "$cycles" -lt 1 ]; then
   exit 2
 fi
 case "$mode" in
-  full|incremental|encrypted) ;;
+  full|incremental|encrypted|bundle|prune) ;;
   *)
-    echo "mode must be full, incremental, or encrypted: $mode" >&2
+    echo "mode must be full, incremental, encrypted, bundle, or prune: $mode" >&2
     exit 2
     ;;
 esac
+if [ "$mode" = "bundle" ] && ! command -v git >/dev/null 2>&1; then
+  echo "bundle soak requires git in PATH" >&2
+  exit 1
+fi
 if [ "$mode" = "encrypted" ] && ! command -v openssl >/dev/null 2>&1; then
   echo "encrypted soak requires openssl in PATH" >&2
   exit 1
@@ -72,7 +77,19 @@ run_impl() {
   printf 'soak-pass\n' > "$passphrase"
   chmod 600 "$passphrase"
 
+  if [ "$mode" = "bundle" ]; then
+    git -C "$project" init -q -b main >/dev/null 2>&1
+    git -C "$project" config user.email soak@example.com
+    git -C "$project" config user.name "Soak Test"
+    git -C "$project" add . >/dev/null 2>&1
+    git -C "$project" commit -q -m "cycle 0" >/dev/null 2>&1
+  fi
+
   local backup_args=(--always-archive --keep 5 --yes)
+  case "$mode" in
+    bundle) backup_args=(--keep 5 --yes) ;;
+    prune) backup_args=(--always-archive --yes) ;;
+  esac
   local verify_args=()
   local restore_args=()
   case "$mode" in
@@ -87,8 +104,15 @@ run_impl() {
   local i
   for ((i = 1; i <= cycles; i++)); do
     printf 'cycle %s\n' "$i" > "$project/file.txt"
+    if [ "$mode" = "bundle" ]; then
+      git -C "$project" add . >/dev/null 2>&1
+      git -C "$project" commit -q -m "cycle $i" >/dev/null 2>&1
+    fi
     "${command[@]}" backup "$project" --backup-dest "$dest" \
       "${backup_args[@]}" >/dev/null 2>&1
+    if [ "$mode" = "prune" ]; then
+      "${command[@]}" prune "$dest" --keep 5 --apply --yes >/dev/null 2>&1
+    fi
     local manifest
     manifest="$(ls -t "$dest/soak"/manifest-*.json | sed -n 1p)"
     "${command[@]}" verify "$manifest" "${verify_args[@]}" >/dev/null 2>&1
