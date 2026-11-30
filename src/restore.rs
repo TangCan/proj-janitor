@@ -4,6 +4,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -12,10 +13,7 @@ use url::Url;
 #[cfg(unix)]
 use std::{
     os::unix::process::CommandExt,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);

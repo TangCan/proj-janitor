@@ -17,9 +17,11 @@ use crate::project::{
     github_url, inspect, inspect_bundle_recovery, inspect_recovery, verify_local_tags,
 };
 use crate::restore::{
-    RemoteProbe, RestoreInterrupted, estimated_restore_bytes, probe_lfs_batch_for_test,
-    probe_remote, redact_remote, restore_cmd, run_git_with_timeout_opts, validate_git_restore,
+    RemoteProbe, estimated_restore_bytes, probe_lfs_batch_for_test, probe_remote, redact_remote,
+    restore_cmd, validate_git_restore,
 };
+#[cfg(unix)]
+use crate::restore::{RestoreInterrupted, run_git_with_timeout_opts};
 use crate::retention::{apply_retention_plan, plan_retention};
 use flate2::{Compression, write::GzEncoder};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3415,6 +3417,7 @@ fn fake_git_path(bin_dir: &Path) -> String {
         .into_owned()
 }
 
+#[cfg(unix)]
 fn write_hanging_fake_git(bin_dir: &Path, marker: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let script = format!(
